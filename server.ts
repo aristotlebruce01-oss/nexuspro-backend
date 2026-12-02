@@ -21,6 +21,7 @@ import {
   verifyPassword,
 } from './server/store.ts';
 import type {
+  AuthUser,
   BetMode,
   BetSelection,
   BoostedSpecial,
@@ -1547,7 +1548,7 @@ async function startServer() {
         return;
       }
       const body = outcome.body as {
-        deposit: DepositLog; transaction?: StoredWalletTransaction; user: StoredUser;
+        deposit: DepositLog; transaction?: StoredWalletTransaction; user: AuthUser;
         duplicate?: boolean; checkoutUrl?: string; paymentIntentId?: string;
       };
       if (body.duplicate && body.checkoutUrl) {

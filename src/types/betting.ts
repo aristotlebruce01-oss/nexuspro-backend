@@ -197,6 +197,11 @@ export interface DepositLog {
   status: DepositStatus;
   providerReference?: string;
   providerEventId?: string;
+  providerIntentId?: string;
+  providerCheckoutUrl?: string;
+  providerClientSecret?: string;
+  providerStatus?: string;
+  idempotencyKey?: string;
   bonusCredited?: number;
   confirmedAt?: string;
   clearanceStep?: 1 | 2 | 3;
