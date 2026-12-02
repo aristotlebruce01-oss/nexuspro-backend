@@ -1,0 +1,16 @@
+{
+  "users": [],
+  "deposits": [],
+  "commissions": [],
+  "payoutAccounts": [],
+  "matches": [],
+  "boostedSpecials": [],
+  "bookingCodes": [],
+  "tickets": [],
+  "transactions": [],
+  "paymentNotifications": [],
+  "cashierSettings": {
+    "minDeposit": 200,
+    "minWithdrawal": 50
+  }
+}

@@ -1,0 +1,93 @@
+--- a/server/pgStore.ts
++++ b/server/pgStore.ts
+@@ -38,6 +38,11 @@
+     connectionString,
+     max: 10,
+     connectionTimeoutMillis: 15000,
++    // Keep idle Neon sockets alive and retire idle connections before stale
++    // server-side sockets are likely to be reused.
++    idleTimeoutMillis: 30000,
++    keepAlive: true,
++    keepAliveInitialDelayMillis: 10000,
+     ssl: isLocal ? false : { rejectUnauthorized: false },
+   };
+ }
+@@ -53,8 +58,16 @@
+       throw new Error('DATABASE_URL is not configured.');
+     }
+     global._nexusPgPool = new Pool(cfg);
++    // `pg` emits this for errors on idle pooled clients (for example,
++    // Neon closing an idle socket). Always attach a listener so the event
++    // is logged and does not become an unhandled EventEmitter error.
+     global._nexusPgPool.on('error', (err) => {
+-      console.error('Unexpected PostgreSQL pool error:', err);
++      const pgError = err as NodeJS.ErrnoException;
++      console.error('Unexpected PostgreSQL pool error:', {
++        message: pgError.message,
++        code: pgError.code,
++        stack: pgError.stack,
++      });
+     });
+   }
+   return global._nexusPgPool;
+@@ -241,31 +254,35 @@
+ }
+ 
+ async function readDbSnapshot(client: PoolClient): Promise<NexusDb> {
+-  const [
+-    usersRes,
+-    depositsRes,
+-    commissionsRes,
+-    payoutsRes,
+-    matchesRes,
+-    boostsRes,
+-    codesRes,
+-    ticketsRes,
+-    txRes,
+-    notifRes,
+-    settingsRes,
+-  ] = await Promise.all([
+-    client.query('SELECT * FROM users ORDER BY created_at ASC'),
+-    client.query('SELECT * FROM deposits ORDER BY sort_order ASC, created_at DESC'),
+-    client.query('SELECT * FROM commissions ORDER BY sort_order ASC, created_at DESC'),
+-    client.query('SELECT * FROM payout_accounts ORDER BY sort_order ASC, updated_at DESC'),
+-    client.query('SELECT data FROM matches ORDER BY sort_order ASC'),
+-    client.query('SELECT data FROM boosted_specials ORDER BY sort_order ASC'),
+-    client.query('SELECT * FROM booking_codes ORDER BY sort_order ASC'),
+-    client.query('SELECT * FROM bet_tickets ORDER BY sort_order ASC'),
+-    client.query('SELECT * FROM wallet_transactions ORDER BY sort_order ASC'),
+-    client.query('SELECT * FROM payment_notifications ORDER BY processed_at DESC'),
+-    client.query('SELECT * FROM cashier_settings WHERE id = $1', ['default']),
+-  ]);
++  // A PoolClient represents one PostgreSQL connection. Do not submit
++  // concurrent queries to it with Promise.all(): pg clients execute one
++  // query at a time, and overlapping submissions can trigger the
++  // "client is already executing a query" warning. Keep these reads
++  // sequential on this client so pgMutateDb retains its transaction snapshot.
++  const usersRes = await client.query('SELECT * FROM users ORDER BY created_at ASC');
++  const depositsRes = await client.query(
++    'SELECT * FROM deposits ORDER BY sort_order ASC, created_at DESC'
++  );
++  const commissionsRes = await client.query(
++    'SELECT * FROM commissions ORDER BY sort_order ASC, created_at DESC'
++  );
++  const payoutsRes = await client.query(
++    'SELECT * FROM payout_accounts ORDER BY sort_order ASC, updated_at DESC'
++  );
++  const matchesRes = await client.query('SELECT data FROM matches ORDER BY sort_order ASC');
++  const boostsRes = await client.query(
++    'SELECT data FROM boosted_specials ORDER BY sort_order ASC'
++  );
++  const codesRes = await client.query('SELECT * FROM booking_codes ORDER BY sort_order ASC');
++  const ticketsRes = await client.query('SELECT * FROM bet_tickets ORDER BY sort_order ASC');
++  const txRes = await client.query('SELECT * FROM wallet_transactions ORDER BY sort_order ASC');
++  const notifRes = await client.query(
++    'SELECT * FROM payment_notifications ORDER BY processed_at DESC'
++  );
++  const settingsRes = await client.query(
++    'SELECT * FROM cashier_settings WHERE id = $1',
++    ['default']
++  );
+ 
+   const users: StoredUser[] = usersRes.rows.map((r) => ({
+     id: String(r.id),
