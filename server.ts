@@ -851,18 +851,6 @@ async function startServer() {
     })
   );
 
-  // Lightweight API request logging. Never log authorization headers or request bodies.
-  app.use('/api', (req, res, next) => {
-    const startedAt = Date.now();
-    const requestId = crypto.randomUUID();
-    res.setHeader('X-Request-Id', requestId);
-    console.info(`[api] ${requestId} ${req.method} ${req.path} started`);
-    res.on('finish', () => {
-      console.info(`[api] ${requestId} ${req.method} ${req.path} ${res.statusCode} ${Date.now() - startedAt}ms`);
-    });
-    next();
-  });
-
   // Public bootstrap status
   app.get(
     '/api/auth/status',
@@ -1499,19 +1487,6 @@ async function startServer() {
         return;
       }
 
-      const maskedPhone = network
-        ? `${customerPhone.slice(0, 3)}*****${customerPhone.slice(-2)}`
-        : 'not-applicable';
-      console.info('[deposit] request accepted', {
-        method: methodLabel,
-        network: network || 'CARD',
-        amountGhs: Number(amount.toFixed(2)),
-        amountPesewas: Math.round(amount * 100),
-        currency: currencyRequested,
-        phone: maskedPhone,
-        phoneLength: customerPhone.length,
-      });
-
       const outcome = await mutateStore((db) => {
         const actor = db.users.find((u) => u.id === req.authUser!.id);
         if (!actor) return { result: { status: 404, body: { error: 'Account not found.' } }, save: false };
@@ -1537,6 +1512,7 @@ async function startServer() {
               deposit: existing, transaction: existingTx, user: sanitizeUser(actor),
               status: existing.status, duplicate: true, checkoutUrl: existing.providerCheckoutUrl,
               paymentIntentId: existing.providerIntentId,
+              nextAction: existing.providerNextAction ?? { type: 'none' },
             } }, save: false,
           };
         }
@@ -1597,12 +1573,6 @@ async function startServer() {
 
       let gatewayResponse: Awaited<ReturnType<typeof fetch>>;
       let gatewayData: Record<string, any> = {};
-      const providerStartedAt = Date.now();
-      console.info('[deposit] sending ShinobiPay intent', {
-        reference: body.deposit.providerReference,
-        network: network || 'CARD',
-        amountPesewas: amountMinor,
-      });
       try {
         gatewayResponse = await fetch(`${apiBase}/v1/payment_intents`, {
           method: 'POST',
@@ -1615,23 +1585,8 @@ async function startServer() {
           signal: AbortSignal.timeout(20000),
         });
         gatewayData = await gatewayResponse.json().catch(() => ({})) as Record<string, any>;
-        const providerErrorText = gatewayData?.error?.message || gatewayData?.error || gatewayData?.message;
-        console.info('[deposit] ShinobiPay response', {
-          reference: body.deposit.providerReference,
-          httpStatus: gatewayResponse.status,
-          providerStatus: cleanString(gatewayData?.status, 60) || 'not-returned',
-          elapsedMs: Date.now() - providerStartedAt,
-          providerMessage: typeof providerErrorText === 'string'
-            ? providerErrorText.slice(0, 300)
-            : 'no error message returned',
-        });
       } catch (error) {
-        console.error('[deposit] ShinobiPay request failed or timed out', {
-          reference: body.deposit.providerReference,
-          network: network || 'CARD',
-          elapsedMs: Date.now() - providerStartedAt,
-          error: error instanceof Error ? error.message : 'unknown',
-        });
+        console.error('ShinobiPay create intent network error:', error instanceof Error ? error.message : 'unknown');
         res.status(202).json({
           deposit: body.deposit, transaction: body.transaction, user: body.user,
           status: 'unknown', providerReference: body.deposit.providerReference,
@@ -1668,6 +1623,15 @@ async function startServer() {
       const checkoutUrl = cleanString(gatewayData.checkout_url, 1000);
       const clientSecret = cleanString(gatewayData.client_secret, 300);
       const providerStatus = cleanString(gatewayData.status, 60) || 'requires_action';
+      const providerNextAction = gatewayData.next_action && typeof gatewayData.next_action === 'object'
+        ? gatewayData.next_action as Record<string, unknown>
+        : { type: 'none' };
+      console.info('[deposit] ShinobiPay next action', {
+        reference: body.deposit.providerReference,
+        actionType: cleanString(providerNextAction.type, 40) || 'none',
+        ussdFallbackAvailable: Boolean(providerNextAction.ussd_fallback),
+        redirectRequired: cleanString(providerNextAction.type, 40) === 'redirect',
+      });
       await mutateStore((db) => {
         const dep = db.deposits.find((d) => d.id === body.deposit.id);
         if (dep) {
@@ -1675,6 +1639,7 @@ async function startServer() {
           dep.providerCheckoutUrl = checkoutUrl;
           dep.providerClientSecret = clientSecret;
           dep.providerStatus = providerStatus;
+          dep.providerNextAction = providerNextAction;
         }
         return { result: null, save: true };
       });
@@ -1684,9 +1649,11 @@ async function startServer() {
         status: providerStatus, providerReference: body.deposit.providerReference,
         paymentIntentId: intentId, checkoutUrl,
         nextAction: gatewayData.next_action ?? { type: 'none' },
-        message: checkoutUrl
-          ? 'Payment created. Continue to ShinobiPay secure checkout and approve the payment.'
-          : 'Payment created and awaiting mobile money approval.',
+        message: cleanString((gatewayData.next_action as Record<string, unknown> | undefined)?.type, 40) === 'await_prompt'
+          ? 'Payment request created. Check your phone and approve the mobile money prompt.'
+          : cleanString((gatewayData.next_action as Record<string, unknown> | undefined)?.type, 40) === 'redirect'
+            ? 'Payment requires a secure redirect to complete.'
+            : 'Payment created. Follow the next step shown on screen; your wallet will update after confirmation.',
       });
     })
   );
@@ -1887,7 +1854,13 @@ async function startServer() {
         return;
       }
       if (deposit.status === 'completed') {
-        res.json({ verified: true, status: 'completed', deposit });
+        const creditedUser = db.users.find((u) => u.id === deposit.userId);
+        res.json({
+          verified: true,
+          status: 'completed',
+          deposit,
+          user: creditedUser ? sanitizeUser(creditedUser) : undefined,
+        });
         return;
       }
 
