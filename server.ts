@@ -964,7 +964,6 @@ async function startServer() {
         valid: true,
         referralCode: referrer.referralCode,
         referrerRole: referrer.role,
-        referrerName: referrer.name,
       });
     })
   );
@@ -977,12 +976,18 @@ async function startServer() {
       const phone = cleanString(req.body?.phone ?? req.body?.contact, 40);
       const email = cleanString(req.body?.email, 80).toLowerCase();
       const password = typeof req.body?.password === 'string' ? req.body.password : '';
+      const confirmPassword = typeof req.body?.confirmPassword === 'string' ? req.body.confirmPassword : '';
       const referralCode = cleanString(req.body?.referralCode, 24).toUpperCase();
 
       if (!name || !phone || !email || password.length < 6) {
         res
           .status(400)
           .json({ error: 'Full name, mobile number, email, and password (6+ chars) are required.' });
+        return;
+      }
+
+      if (password !== confirmPassword) {
+        res.status(400).json({ error: 'Passwords do not match.' });
         return;
       }
 
