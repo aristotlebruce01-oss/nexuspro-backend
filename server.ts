@@ -437,7 +437,7 @@ function verifyPaymentWebhookSignature(req: RawBodyRequest): { ok: boolean; prov
   const webhookSecret = process.env.PAYMENT_WEBHOOK_SECRET?.trim() || '';
   const paystackSecret = process.env.PAYSTACK_SECRET_KEY?.trim() || '';
 
-  if (!webhookSecret && !paystackSecret) {
+  if (!webhookSecret && !paystackSecret && !process.env.SHINOBIPAY_WEBHOOK_SECRET?.trim()) {
     return {
       ok: false,
       provider: 'unknown',
@@ -446,6 +446,33 @@ function verifyPaymentWebhookSignature(req: RawBodyRequest): { ok: boolean; prov
   }
 
   const rawPayload = req.rawBody ?? Buffer.from(JSON.stringify(req.body ?? {}), 'utf-8');
+
+  // ShinobiPay (AkwaPay API v1): HMAC-SHA256 over "<timestamp>.<raw body>".
+  const shinobiSecret = process.env.SHINOBIPAY_WEBHOOK_SECRET?.trim() || '';
+  const shinobiSig = cleanString(req.headers['x-akwapay-signature'], 500);
+  if (shinobiSecret && shinobiSig) {
+    const parts = Object.fromEntries(
+      shinobiSig.split(',').map((part) => {
+        const index = part.indexOf('=');
+        return index > 0 ? [part.slice(0, index).trim(), part.slice(index + 1).trim()] : ['', ''];
+      }).filter(([key, value]) => Boolean(key && value))
+    );
+    const timestamp = Number(parts.t);
+    const signature = String(parts.v1 || '');
+    const age = Math.abs(Math.floor(Date.now() / 1000) - timestamp);
+    if (!Number.isFinite(timestamp) || !signature || age > 300 || !/^[a-f0-9]{64}$/i.test(signature)) {
+      return { ok: false, provider: 'shinobipay', error: 'Invalid or expired ShinobiPay webhook signature.' };
+    }
+    const expected = crypto.createHmac('sha256', shinobiSecret)
+      .update(`${timestamp}.${rawPayload}`)
+      .digest('hex');
+    const a = Buffer.from(signature.toLowerCase(), 'hex');
+    const b = Buffer.from(expected.toLowerCase(), 'hex');
+    if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+      return { ok: true, provider: 'shinobipay' };
+    }
+    return { ok: false, provider: 'shinobipay', error: 'Invalid ShinobiPay webhook signature.' };
+  }
 
   const paystackSig = cleanString(req.headers['x-paystack-signature'], 200);
   if (paystackSecret && paystackSig) {
@@ -1413,7 +1440,7 @@ async function startServer() {
     })
   );
 
-  // Initiate a PENDING deposit (remains pending until verified payment provider webhook confirms it)
+  // Create a ShinobiPay payment intent. Amounts sent to ShinobiPay are integer pesewas.
   app.post(
     '/api/deposits',
     requireAuth,
@@ -1421,111 +1448,199 @@ async function startServer() {
       const amount = Number(req.body?.amount);
       const methodLabel = cleanString(req.body?.methodLabel, 60) || 'MTN Mobile Money';
       const phoneOrRef = cleanString(req.body?.phoneOrRef, 60);
+      const currencyRequested = cleanString(req.body?.currency, 10).toUpperCase() || 'GHS';
       const idempotencyKey = cleanString(
         req.headers['x-idempotency-key'] ?? req.body?.idempotencyKey,
-        80
-      );
+        100
+      ) || crypto.randomUUID();
 
-      if (!Number.isFinite(amount) || amount <= 0 || amount > 10_000_000) {
-        res.status(400).json({ error: 'Deposit amount must be a valid positive number.' });
+      if (!Number.isFinite(amount) || amount <= 0 || amount > 10_000_000 ||
+          Math.abs(amount * 100 - Math.round(amount * 100)) > 0.00001) {
+        res.status(400).json({ error: 'Deposit amount must be positive and have no more than two decimal places.' });
+        return;
+      }
+
+      const secretKey = process.env.SHINOBIPAY_SECRET_KEY?.trim() || '';
+      const apiBase = (process.env.SHINOBIPAY_API_URL?.trim() || 'https://akwapayapi.onrender.com').replace(/\/$/, '');
+      if (!secretKey) {
+        res.status(503).json({ error: 'ShinobiPay is not configured. Please contact support.' });
+        return;
+      }
+
+      const network = /mtn/i.test(methodLabel) ? 'MTN'
+        : /telecel|vodafone/i.test(methodLabel) ? 'TELECEL'
+        : /airtel|tigo/i.test(methodLabel) ? 'AIRTELTIGO'
+        : '';
+      const isCard = /card|debit|bank/i.test(methodLabel);
+      if (currencyRequested !== 'GHS' || (!network && !isCard)) {
+        res.status(400).json({ error: 'ShinobiPay currently supports Ghana mobile money (MTN, Telecel, AirtelTigo) and card deposits in GHS.' });
+        return;
+      }
+
+      let customerPhone = phoneOrRef.replace(/[^\d+]/g, '');
+      if (customerPhone.startsWith('+233')) customerPhone = `0${customerPhone.slice(4)}`;
+      else if (customerPhone.startsWith('233')) customerPhone = `0${customerPhone.slice(3)}`;
+      else if (/^\d{9}$/.test(customerPhone)) customerPhone = `0${customerPhone}`;
+      if (network && !/^0\d{9}$/.test(customerPhone)) {
+        res.status(400).json({ error: 'Enter a valid Ghana mobile money number.' });
         return;
       }
 
       const outcome = await mutateStore((db) => {
         const actor = db.users.find((u) => u.id === req.authUser!.id);
-        if (!actor) {
-          return { result: { status: 404, body: { error: 'Account not found.' } }, save: false };
+        if (!actor) return { result: { status: 404, body: { error: 'Account not found.' } }, save: false };
+        const currency = normalizeCurrency(currencyRequested);
+        if (currency !== 'GHS') {
+          return { result: { status: 400, body: { error: 'ShinobiPay deposits are currently configured for GHS.' } }, save: false };
         }
-
-        const currency = normalizeCurrency(req.body?.currency ?? actor.currency);
         if (amount < db.cashierSettings.minDeposit) {
-          return {
-            result: {
-              status: 400,
-              body: { error: `Minimum deposit is ${db.cashierSettings.minDeposit.toFixed(2)}.` },
-            },
-            save: false,
-          };
+          return { result: { status: 400, body: { error: `Minimum deposit is ${db.cashierSettings.minDeposit.toFixed(2)}.` } }, save: false };
         }
 
-        if (idempotencyKey) {
-          const existing = db.deposits.find(
-            (d) => d.userId === actor.id && d.providerReference === idempotencyKey
-          );
-          if (existing) {
-            const existingTx = db.transactions.find((t) => t.depositId === existing.id);
-            return {
-              result: {
-                status: 200,
-                body: {
-                  deposit: existing,
-                  transaction: existingTx,
-                  user: sanitizeUser(actor),
-                  status: existing.status,
-                  duplicate: true,
-                },
-              },
-              save: false,
-            };
+        const existing = db.deposits.find((d) => d.userId === actor.id && d.idempotencyKey === idempotencyKey);
+        if (existing) {
+          if (Math.abs(existing.amount - amount) > 0.001 ||
+              existing.currency !== currency ||
+              existing.methodLabel !== methodLabel ||
+              (network && existing.phoneOrRef !== customerPhone)) {
+            return { result: { status: 409, body: { error: 'This idempotency key was already used for a different deposit request. Start a new attempt.' } }, save: false };
           }
+          const existingTx = db.transactions.find((t) => t.depositId === existing.id);
+          return {
+            result: { status: 200, body: {
+              deposit: existing, transaction: existingTx, user: sanitizeUser(actor),
+              status: existing.status, duplicate: true, checkoutUrl: existing.providerCheckoutUrl,
+              paymentIntentId: existing.providerIntentId,
+            } }, save: false,
+          };
         }
 
         const nowIso = new Date().toISOString();
         const timeLabel = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-        const providerReference =
-          idempotencyKey || `NP-PAY-${crypto.randomBytes(5).toString('hex').toUpperCase()}`;
-
+        const providerReference = `NP-${crypto.randomUUID()}`;
         const depositLog: DepositLog = {
-          id: `dep-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
-          userId: actor.id,
-          userName: actor.name,
-          userContact: actor.contact,
-          amount: Number(amount.toFixed(2)),
-          currency,
-          methodLabel,
-          phoneOrRef: phoneOrRef || actor.contact,
-          status: 'pending',
-          providerReference,
-          bonusCredited: 0,
-          referralCodeUsed: actor.referredByCode,
-          commissionRate: 0,
-          commissionAmount: 0,
-          createdAt: nowIso,
-          archivedAt: null,
+          id: `dep-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+          userId: actor.id, userName: actor.name, userContact: actor.contact,
+          amount: Number(amount.toFixed(2)), currency: 'GHS', methodLabel,
+          phoneOrRef: network ? customerPhone : (phoneOrRef || actor.contact),
+          status: 'pending', providerReference, idempotencyKey,
+          providerStatus: 'creating', bonusCredited: 0,
+          referralCodeUsed: actor.referredByCode, commissionRate: 0, commissionAmount: 0,
+          createdAt: nowIso, archivedAt: null,
         };
-
         const txEntry: StoredWalletTransaction = {
-          id: `tx-dep-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
-          userId: actor.id,
-          depositId: depositLog.id,
-          type: 'deposit',
-          methodLabel,
-          amount: depositLog.amount,
-          currency,
-          timestamp: timeLabel,
-          reference: providerReference,
-          status: 'pending',
+          id: `tx-dep-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+          userId: actor.id, depositId: depositLog.id, type: 'deposit', methodLabel,
+          amount: depositLog.amount, currency: 'GHS', timestamp: timeLabel,
+          reference: providerReference, status: 'pending',
         };
-
         db.deposits.unshift(depositLog);
         db.transactions.unshift(txEntry);
-
-        return {
-          result: {
-            status: 202,
-            body: {
-              deposit: depositLog,
-              transaction: txEntry,
-              user: sanitizeUser(actor),
-              status: 'pending',
-              message: `Payment initiated (${providerReference}). Deposit remains pending until confirmed by the payment provider.`,
-            },
-          },
-          save: true,
-        };
+        return { result: { status: 201, body: {
+          deposit: depositLog, transaction: txEntry, user: sanitizeUser(actor),
+          status: 'pending', providerReference,
+        } }, save: true };
       });
 
-      res.status(outcome.status).json(outcome.body);
+      if (outcome.status >= 400) {
+        res.status(outcome.status).json(outcome.body);
+        return;
+      }
+      const body = outcome.body as {
+        deposit: DepositLog; transaction?: StoredWalletTransaction; user: StoredUser;
+        duplicate?: boolean; checkoutUrl?: string; paymentIntentId?: string;
+      };
+      if (body.duplicate && body.checkoutUrl) {
+        res.status(200).json({ ...body, message: 'This payment attempt already exists. Continue to the existing secure checkout.' });
+        return;
+      }
+      // If a previous create request timed out before we received the response,
+      // retry the exact same payload with the same ShinobiPay idempotency key.
+
+      const amountMinor = Math.round(amount * 100);
+      const requestBody: Record<string, unknown> = {
+        amount: amountMinor,
+        currency: 'GHS',
+        method: isCard ? 'card' : 'mobile_money',
+        customer: network ? { phone: customerPhone } : { name: body.user.name, email: body.user.email },
+        reference: body.deposit.providerReference,
+        description: `NexusPro wallet deposit ${body.deposit.providerReference}`,
+        metadata: { nexuspro_deposit_id: body.deposit.id, nexuspro_user_id: body.user.id },
+      };
+      if (network) requestBody.network = network;
+
+      let gatewayResponse: Awaited<ReturnType<typeof fetch>>;
+      let gatewayData: Record<string, any> = {};
+      try {
+        gatewayResponse = await fetch(`${apiBase}/v1/payment_intents`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${secretKey}`,
+            'Idempotency-Key': idempotencyKey,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(requestBody),
+          signal: AbortSignal.timeout(20000),
+        });
+        gatewayData = await gatewayResponse.json().catch(() => ({})) as Record<string, any>;
+      } catch (error) {
+        console.error('ShinobiPay create intent network error:', error instanceof Error ? error.message : 'unknown');
+        res.status(202).json({
+          deposit: body.deposit, transaction: body.transaction, user: body.user,
+          status: 'unknown', providerReference: body.deposit.providerReference,
+          message: 'Payment status is being checked. Do not retry or create another deposit yet.',
+        });
+        return;
+      }
+
+      if (!gatewayResponse.ok) {
+        const gatewayError = gatewayData?.error?.message || gatewayData?.error || 'ShinobiPay could not start this payment.';
+        if (gatewayResponse.status >= 500 || gatewayResponse.status === 429) {
+          res.status(202).json({
+            deposit: body.deposit, transaction: body.transaction, user: body.user,
+            status: 'unknown', providerReference: body.deposit.providerReference,
+            message: 'The payment provider is temporarily unavailable. Your request is held for reconciliation; do not submit it again.',
+          });
+          return;
+        }
+        await mutateStore((db) => {
+          const dep = db.deposits.find((d) => d.id === body.deposit.id);
+          if (dep && dep.status === 'pending') dep.providerStatus = 'failed';
+          const tx = db.transactions.find((t) => t.depositId === body.deposit.id);
+          if (tx && tx.status === 'pending') tx.status = 'failed';
+          return { result: null, save: true };
+        });
+        res.status(gatewayResponse.status === 402 ? 402 : 400).json({
+          error: typeof gatewayError === 'string' ? gatewayError : 'ShinobiPay rejected the payment request.',
+          retryable: Boolean(gatewayData?.error?.retryable_by_customer),
+        });
+        return;
+      }
+
+      const intentId = cleanString(gatewayData.id, 120);
+      const checkoutUrl = cleanString(gatewayData.checkout_url, 1000);
+      const clientSecret = cleanString(gatewayData.client_secret, 300);
+      const providerStatus = cleanString(gatewayData.status, 60) || 'requires_action';
+      await mutateStore((db) => {
+        const dep = db.deposits.find((d) => d.id === body.deposit.id);
+        if (dep) {
+          dep.providerIntentId = intentId;
+          dep.providerCheckoutUrl = checkoutUrl;
+          dep.providerClientSecret = clientSecret;
+          dep.providerStatus = providerStatus;
+        }
+        return { result: null, save: true };
+      });
+
+      res.status(202).json({
+        deposit: body.deposit, transaction: body.transaction, user: body.user,
+        status: providerStatus, providerReference: body.deposit.providerReference,
+        paymentIntentId: intentId, checkoutUrl,
+        nextAction: gatewayData.next_action ?? { type: 'none' },
+        message: checkoutUrl
+          ? 'Payment created. Continue to ShinobiPay secure checkout and approve the payment.'
+          : 'Payment created and awaiting mobile money approval.',
+      });
     })
   );
 
@@ -1642,9 +1757,9 @@ async function startServer() {
     })
   );
 
-  // Verified Payment Provider Webhook (strict signature check + atomic idempotency)
+  // ShinobiPay webhook (also retains the legacy provider webhook URL).
   app.post(
-    '/api/payments/webhook',
+    ['/api/payments/webhook', '/api/payments/shinobipay/webhook'],
     asyncHandler(async (req, res) => {
       const sigCheck = verifyPaymentWebhookSignature(req);
       if (!sigCheck.ok) {
@@ -1653,66 +1768,60 @@ async function startServer() {
         return;
       }
 
-      const payload = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
-        string,
-        unknown
-      >;
-      const dataObj =
-        payload.data && typeof payload.data === 'object'
-          ? (payload.data as Record<string, unknown>)
-          : undefined;
+      const payload = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, any>;
+      const dataObj = payload.data && typeof payload.data === 'object'
+        ? payload.data as Record<string, any> : {};
+      const eventType = cleanString(payload.type ?? payload.event ?? req.headers['x-akwapay-event-type'], 100).toLowerCase();
 
-      const eventId = cleanString(
-        payload.eventId ?? payload.event_id ?? payload.id ?? dataObj?.id,
-        120
-      );
+      // ShinobiPay event IDs are top-level evt_...; the merchant reference is data.reference.
+      const eventId = cleanString(payload.id ?? payload.eventId ?? payload.event_id ?? dataObj.id, 120);
       const providerReference = cleanString(
-        payload.providerReference ?? payload.reference ?? dataObj?.reference,
+        dataObj.reference ?? payload.providerReference ?? payload.reference,
         120
       );
-
       if (!eventId || !providerReference) {
-        res.status(400).json({ error: 'Webhook requires both eventId and providerReference.' });
+        res.status(400).json({ error: 'Webhook requires an event id and merchant payment reference.' });
         return;
       }
 
-      const rawStatus = cleanString(
-        payload.status ?? dataObj?.status ?? payload.event,
-        60
-      ).toLowerCase();
-      const normalizedStatus: 'success' | 'failed' =
-        rawStatus === 'success' ||
-        rawStatus === 'completed' ||
-        rawStatus === 'charge.success'
-          ? 'success'
-          : 'failed';
-
-      let amountVal: number | undefined;
-      if (typeof payload.amount === 'number') {
-        amountVal = payload.amount;
-      } else if (typeof dataObj?.amount === 'number') {
-        // Paystack reports minor units (kobo/pesewas)
-        amountVal = sigCheck.provider === 'paystack' ? dataObj.amount / 100 : dataObj.amount;
+      const rawStatus = cleanString(dataObj.status ?? payload.status ?? eventType, 100).toLowerCase();
+      if (rawStatus.includes('processing') || rawStatus === 'created' || rawStatus === 'requires_action' || rawStatus === 'unknown') {
+        res.status(200).json({ ok: true, ignored: true, status: rawStatus, message: 'Payment is not final; deposit remains pending.' });
+        return;
+      }
+      const isSuccess = rawStatus === 'succeeded' || rawStatus === 'success' ||
+        rawStatus === 'completed' || eventType === 'payment_intent.succeeded';
+      const isFailure = rawStatus === 'failed' || rawStatus === 'failure' ||
+        eventType === 'payment_intent.failed';
+      if (!isSuccess && !isFailure) {
+        res.status(200).json({ ok: true, ignored: true, status: rawStatus || 'unrecognized' });
+        return;
       }
 
-      const currencyVal = cleanString(payload.currency ?? dataObj?.currency, 10) || undefined;
+      // ShinobiPay reports minor units. Prefer merchant_amount when supplied because
+      // customer-paid fees may make the gross amount larger than the wallet credit.
+      let amountMajor: number | undefined;
+      const minorAmount = typeof dataObj.merchant_amount === 'number'
+        ? dataObj.merchant_amount
+        : typeof dataObj.amount === 'number' ? dataObj.amount
+        : typeof payload.amount === 'number' ? payload.amount : undefined;
+      if (typeof minorAmount === 'number' && Number.isInteger(minorAmount)) {
+        amountMajor = minorAmount / 100;
+      }
+      const currency = cleanString(dataObj.currency ?? payload.currency, 10).toUpperCase() || undefined;
 
       const outcome = await mutateStore((db) => {
         const resObj = applyVerifiedPaymentConfirmationInDb(db, {
           provider: sigCheck.provider,
           eventId,
           providerReference,
-          status: normalizedStatus,
-          amount: amountVal,
-          currency: currencyVal,
+          status: isSuccess ? 'success' : 'failed',
+          amount: amountMajor,
+          currency,
           payload,
         });
-        return {
-          result: { status: resObj.httpStatus, body: resObj.body },
-          save: resObj.save,
-        };
+        return { result: { status: resObj.httpStatus, body: resObj.body }, save: resObj.save };
       });
-
       res.status(outcome.status).json(outcome.body);
     })
   );
@@ -1733,6 +1842,38 @@ async function startServer() {
       if (deposit.status === 'completed') {
         res.json({ verified: true, status: 'completed', deposit });
         return;
+      }
+
+      const shinobiKey = process.env.SHINOBIPAY_SECRET_KEY?.trim() || '';
+      const shinobiBase = (process.env.SHINOBIPAY_API_URL?.trim() || 'https://akwapayapi.onrender.com').replace(/\/$/, '');
+      if (shinobiKey && deposit.providerIntentId) {
+        const statusRes = await fetch(`${shinobiBase}/v1/payment_intents/${encodeURIComponent(deposit.providerIntentId)}`, {
+          headers: { Authorization: `Bearer ${shinobiKey}` },
+          signal: AbortSignal.timeout(8000),
+        });
+        if (statusRes.ok) {
+          const intent = await statusRes.json() as Record<string, any>;
+          const intentStatus = cleanString(intent.status, 40).toLowerCase();
+          if (intentStatus === 'succeeded' || intentStatus === 'failed') {
+            const minorAmount = typeof intent.merchant_amount === 'number' ? intent.merchant_amount : intent.amount;
+            const outcome = await mutateStore((txDb) => {
+              const resObj = applyVerifiedPaymentConfirmationInDb(txDb, {
+                provider: 'shinobipay-verify',
+                eventId: `shinobipay-verify-${deposit.providerIntentId}-${intentStatus}`,
+                providerReference: deposit.providerReference!,
+                status: intentStatus === 'succeeded' ? 'success' : 'failed',
+                amount: typeof minorAmount === 'number' && Number.isInteger(minorAmount) ? minorAmount / 100 : undefined,
+                currency: intent.currency,
+                payload: intent,
+              });
+              return { result: { status: resObj.httpStatus, body: resObj.body }, save: resObj.save };
+            });
+            res.status(outcome.status).json(outcome.body);
+            return;
+          }
+          res.json({ verified: false, status: intentStatus || deposit.status, providerStatus: intentStatus, message: 'Payment is not yet confirmed.' });
+          return;
+        }
       }
 
       const paystackKey = process.env.PAYSTACK_SECRET_KEY?.trim() || '';
