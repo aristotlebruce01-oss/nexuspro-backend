@@ -851,6 +851,18 @@ async function startServer() {
     })
   );
 
+  // Lightweight API request logging. Never log authorization headers or request bodies.
+  app.use('/api', (req, res, next) => {
+    const startedAt = Date.now();
+    const requestId = crypto.randomUUID();
+    res.setHeader('X-Request-Id', requestId);
+    console.info(`[api] ${requestId} ${req.method} ${req.path} started`);
+    res.on('finish', () => {
+      console.info(`[api] ${requestId} ${req.method} ${req.path} ${res.statusCode} ${Date.now() - startedAt}ms`);
+    });
+    next();
+  });
+
   // Public bootstrap status
   app.get(
     '/api/auth/status',
@@ -1487,6 +1499,19 @@ async function startServer() {
         return;
       }
 
+      const maskedPhone = network
+        ? `${customerPhone.slice(0, 3)}*****${customerPhone.slice(-2)}`
+        : 'not-applicable';
+      console.info('[deposit] request accepted', {
+        method: methodLabel,
+        network: network || 'CARD',
+        amountGhs: Number(amount.toFixed(2)),
+        amountPesewas: Math.round(amount * 100),
+        currency: currencyRequested,
+        phone: maskedPhone,
+        phoneLength: customerPhone.length,
+      });
+
       const outcome = await mutateStore((db) => {
         const actor = db.users.find((u) => u.id === req.authUser!.id);
         if (!actor) return { result: { status: 404, body: { error: 'Account not found.' } }, save: false };
@@ -1572,6 +1597,12 @@ async function startServer() {
 
       let gatewayResponse: Awaited<ReturnType<typeof fetch>>;
       let gatewayData: Record<string, any> = {};
+      const providerStartedAt = Date.now();
+      console.info('[deposit] sending ShinobiPay intent', {
+        reference: body.deposit.providerReference,
+        network: network || 'CARD',
+        amountPesewas: amountMinor,
+      });
       try {
         gatewayResponse = await fetch(`${apiBase}/v1/payment_intents`, {
           method: 'POST',
@@ -1584,8 +1615,23 @@ async function startServer() {
           signal: AbortSignal.timeout(20000),
         });
         gatewayData = await gatewayResponse.json().catch(() => ({})) as Record<string, any>;
+        const providerErrorText = gatewayData?.error?.message || gatewayData?.error || gatewayData?.message;
+        console.info('[deposit] ShinobiPay response', {
+          reference: body.deposit.providerReference,
+          httpStatus: gatewayResponse.status,
+          providerStatus: cleanString(gatewayData?.status, 60) || 'not-returned',
+          elapsedMs: Date.now() - providerStartedAt,
+          providerMessage: typeof providerErrorText === 'string'
+            ? providerErrorText.slice(0, 300)
+            : 'no error message returned',
+        });
       } catch (error) {
-        console.error('ShinobiPay create intent network error:', error instanceof Error ? error.message : 'unknown');
+        console.error('[deposit] ShinobiPay request failed or timed out', {
+          reference: body.deposit.providerReference,
+          network: network || 'CARD',
+          elapsedMs: Date.now() - providerStartedAt,
+          error: error instanceof Error ? error.message : 'unknown',
+        });
         res.status(202).json({
           deposit: body.deposit, transaction: body.transaction, user: body.user,
           status: 'unknown', providerReference: body.deposit.providerReference,
