@@ -59,6 +59,28 @@ export interface NexusDb {
   cashierSettings: CashierSettings;
 }
 
+export function appendPaymentAuditEvent(
+  db: NexusDb,
+  deposit: DepositLog,
+  eventType: string,
+  eventId: string,
+  payload: Record<string, unknown> = {},
+): void {
+  if (db.paymentNotifications.some((event) => event.providerEventId === eventId)) return;
+  db.paymentNotifications.unshift({
+    id: `audit-${crypto.randomUUID()}`,
+    provider: 'shinobipay',
+    providerEventId: eventId,
+    providerReference: deposit.providerReference ?? deposit.id,
+    depositId: deposit.id,
+    status: eventType,
+    amount: deposit.amount,
+    currency: deposit.currency,
+    processedAt: new Date().toISOString(),
+    payload,
+  });
+}
+
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const DB_FILE = path.join(DATA_DIR, 'nexuspro-db.json');
 

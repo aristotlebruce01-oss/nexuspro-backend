@@ -7,7 +7,9 @@
     "dev": "tsx watch server.ts",
     "build": "npm run lint",
     "start": "tsx server.ts",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "test:shinobipay": "node --experimental-strip-types --test server/shinobipay.test.ts",
+    "test:shinobipay:live": "node server/run-live-test.mjs"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

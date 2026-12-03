@@ -46,3 +46,8 @@ npm run dev
 - Use Neon's pooled connection string for the Render service where available.
 
 The frontend uses `VITE_API_BASE_URL` for API requests. The backend accepts cross-origin requests only from the configured Vercel origin(s).
+
+
+## ShinobiPay integration
+
+See [`docs/shinobipay-integration.md`](docs/shinobipay-integration.md) for required live environment variables, webhook registration, hosted checkout, reconciliation, and the verification status. Do not run live payment tests until you are ready to spend real money.
