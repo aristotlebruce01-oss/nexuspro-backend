@@ -1572,6 +1572,7 @@ async function startServer() {
       }
       // If a previous create request timed out before we received the response,
       // retry the exact same payload with the same ShinobiPay idempotency key.
+      const paymentReference = body.deposit.providerReference || body.deposit.id;
 
       const amountMinor = Math.round(amount * 100);
       const requestBody: Record<string, unknown> = {
@@ -1579,13 +1580,13 @@ async function startServer() {
         currency: 'GHS',
         method: isCard ? 'card' : 'mobile_money',
         customer: network ? { phone: customerPhone } : { name: body.user.name, email: body.user.email },
-        reference: body.deposit.providerReference,
-        description: `NexusPro wallet deposit ${body.deposit.providerReference}`,
+        reference: paymentReference,
+        description: `NexusPro wallet deposit ${paymentReference}`,
         return_url: (() => {
           const frontendOrigin = (process.env.FRONTEND_URL || 'https://nexuspro-live.vercel.app').trim().replace(/\/$/, '');
           const resultUrl = new URL(frontendOrigin);
           resultUrl.searchParams.set('payment_result', '1');
-          resultUrl.searchParams.set('ref', body.deposit.providerReference);
+          resultUrl.searchParams.set('ref', paymentReference);
           return resultUrl.toString();
         })(),
         metadata: { nexuspro_deposit_id: body.deposit.id, nexuspro_user_id: body.user.id },
@@ -2078,10 +2079,10 @@ async function startServer() {
       const refreshed = await readStore();
       const updated = refreshed.deposits.find((d) => d.id === deposit.id);
       await recordShinobiWebhookAudit('admin_recheck_completed', {
-        adminId: req.authUser!.id, providerStatus, outcomeStatus: result.result.httpStatus,
+        adminId: req.authUser!.id, providerStatus, outcomeStatus: result.httpStatus,
       }, undefined, deposit.providerReference, deposit.id);
-      res.status(result.result.httpStatus).json({
-        ok: result.result.httpStatus >= 200 && result.result.httpStatus < 300,
+      res.status(result.httpStatus).json({
+        ok: result.httpStatus >= 200 && result.httpStatus < 300,
         status: providerStatus,
         deposit: updated,
         message: providerStatus === 'succeeded' && updated?.status === 'completed'

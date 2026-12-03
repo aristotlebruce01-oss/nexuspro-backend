@@ -201,11 +201,8 @@ export interface DepositLog {
   providerCheckoutUrl?: string;
   providerClientSecret?: string;
   providerStatus?: string;
+  providerFailureReason?: string;
   providerNextAction?: Record<string, unknown>;
-  providerTotalMinor?: number;
-  providerMerchantMinor?: number;
-  providerFeeMinor?: number;
-  failureReason?: string;
   idempotencyKey?: string;
   bonusCredited?: number;
   confirmedAt?: string;
