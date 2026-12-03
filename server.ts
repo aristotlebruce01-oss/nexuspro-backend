@@ -843,6 +843,14 @@ async function startServer() {
     next();
   });
 
+  app.get('/', (_req, res) => {
+    res.status(200).json({
+      status: 'online',
+      service: 'NexusPro Backend API',
+      health: '/health',
+    });
+  });
+
   app.get('/health', (_req, res) => {
     res.status(200).json({ status: 'ok', storage: 'postgresql' });
   });
@@ -1864,8 +1872,24 @@ async function startServer() {
       const dataObj = payload.data && typeof payload.data === 'object'
         ? payload.data as Record<string, any> : {};
       const eventType = cleanString(payload.type ?? payload.event ?? req.headers['x-akwapay-event-type'], 100).toLowerCase();
-      const eventId = cleanString(payload.id ?? payload.eventId ?? payload.event_id ?? dataObj.id, 120);
-      const providerReference = cleanString(dataObj.reference ?? payload.providerReference ?? payload.reference, 120);
+      const eventId = cleanString(payload.id ?? payload.eventId ?? payload.event_id ?? dataObj.event_id, 120);
+      // ShinobiPay's documented webhook uses data.intent_id for the provider intent ID
+      // and data.reference for the merchant reference (not data.id).
+      const providerIntentId = cleanString(
+        dataObj.intent_id ?? dataObj.payment_intent_id ?? payload.intent_id,
+        120
+      );
+      const providerReference = cleanString(
+        dataObj.reference ?? payload.providerReference ?? payload.reference,
+        120
+      );
+      const metadata = (dataObj.metadata && typeof dataObj.metadata === 'object'
+        ? dataObj.metadata
+        : payload.metadata && typeof payload.metadata === 'object' ? payload.metadata : {}) as Record<string, any>;
+      const localDepositId = cleanString(
+        metadata.nexuspro_deposit_id ?? metadata.deposit_id ?? dataObj.nexuspro_deposit_id,
+        120
+      );
 
       // Record the verified delivery before acknowledging. Detailed processing is
       // deliberately detached so ShinobiPay receives a fast 2xx response.
@@ -1891,14 +1915,43 @@ async function startServer() {
 
           const local = await readStore();
           const matchingDeposit = local.deposits.find((d) =>
-            (d.providerReference && d.providerReference.toUpperCase() === providerReference.toUpperCase()) ||
-            d.id === providerReference
+            (localDepositId && d.id === localDepositId) ||
+            (providerReference && d.providerReference &&
+              d.providerReference.toUpperCase() === providerReference.toUpperCase()) ||
+            (providerReference && d.id === providerReference) ||
+            (providerIntentId && d.providerIntentId === providerIntentId)
           );
-          if (!matchingDeposit?.providerIntentId) {
+          if (!matchingDeposit) {
             await recordShinobiWebhookAudit('ignored_unmatched_payment', {
-              verified: true, eventType, reason: 'No linked ShinobiPay intent found',
-            }, eventId, providerReference);
+              verified: true, eventType,
+              reason: 'No local deposit matched the merchant reference, intent ID, or NexusPro deposit metadata',
+              hasReference: Boolean(providerReference),
+              hasIntentId: Boolean(providerIntentId),
+              hasDepositMetadata: Boolean(localDepositId),
+            }, eventId, providerReference || undefined);
+            console.warn('[ShinobiPay webhook] no local deposit matched event', {
+              eventId, providerReference: providerReference || null,
+              providerIntentId: providerIntentId || null, localDepositId: localDepositId || null,
+            });
             return;
+          }
+
+          // Webhooks can race the create-intent response. Recover and persist the
+          // provider intent ID from ShinobiPay's signed event when it is available.
+          const resolvedIntentId = matchingDeposit.providerIntentId || providerIntentId;
+          if (!resolvedIntentId) {
+            await recordShinobiWebhookAudit('ignored_unmatched_payment', {
+              verified: true, eventType, reason: 'Matched deposit has no ShinobiPay intent ID',
+            }, eventId, providerReference || undefined, matchingDeposit.id);
+            return;
+          }
+          if (!matchingDeposit.providerIntentId && providerIntentId) {
+            await mutateStore((db) => {
+              const row = db.deposits.find((d) => d.id === matchingDeposit.id);
+              if (row && !row.providerIntentId) row.providerIntentId = providerIntentId;
+              if (row && !row.providerReference && providerReference) row.providerReference = providerReference;
+              return { result: null, save: Boolean(row) };
+            });
           }
 
           const shinobiKey = process.env.SHINOBIPAY_SECRET_KEY?.trim() || '';
@@ -1911,7 +1964,7 @@ async function startServer() {
 
           let intentResponse: globalThis.Response;
           try {
-            intentResponse = await fetch(`${getShinobiPayApiRoot()}/v1/payment_intents/${encodeURIComponent(matchingDeposit.providerIntentId)}`, {
+            intentResponse = await fetch(`${getShinobiPayApiRoot()}/v1/payment_intents/${encodeURIComponent(resolvedIntentId)}`, {
               headers: { Authorization: `Bearer ${shinobiKey}` },
               signal: AbortSignal.timeout(12000),
             });
@@ -1961,7 +2014,7 @@ async function startServer() {
             const resObj = applyVerifiedPaymentConfirmationInDb(db, {
               provider: 'shinobipay-verified-webhook',
               eventId,
-              providerReference,
+              providerReference: matchingDeposit.providerReference || matchingDeposit.id,
               status: verifiedStatus === 'succeeded' ? 'success' : 'failed',
               amount: verifiedAmount,
               currency: verifiedCurrency,
