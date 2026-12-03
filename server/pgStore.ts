@@ -106,16 +106,6 @@ const SCHEMA_STATEMENTS: string[] = [
     status TEXT NOT NULL DEFAULT 'completed',
     provider_reference TEXT NULL UNIQUE,
     provider_event_id TEXT NULL,
-    provider_intent_id TEXT NULL UNIQUE,
-    provider_checkout_url TEXT NULL,
-    provider_client_secret TEXT NULL,
-    provider_status TEXT NULL,
-    provider_next_action JSONB NULL,
-    idempotency_key TEXT NULL UNIQUE,
-    provider_total_minor INTEGER NULL,
-    provider_merchant_minor INTEGER NULL,
-    provider_fee_minor INTEGER NULL,
-    failure_reason TEXT NULL,
     bonus_credited DOUBLE PRECISION NOT NULL DEFAULT 0,
     confirmed_at TEXT NULL,
     clearance_step INTEGER NULL,
@@ -126,47 +116,6 @@ const SCHEMA_STATEMENTS: string[] = [
     created_at TEXT NOT NULL,
     archived_at TEXT NULL,
     sort_order BIGINT NOT NULL DEFAULT 0
-  )`,
-  `ALTER TABLE deposits ADD COLUMN IF NOT EXISTS provider_intent_id TEXT NULL`,
-  `ALTER TABLE deposits ADD COLUMN IF NOT EXISTS provider_checkout_url TEXT NULL`,
-  `ALTER TABLE deposits ADD COLUMN IF NOT EXISTS provider_client_secret TEXT NULL`,
-  `ALTER TABLE deposits ADD COLUMN IF NOT EXISTS provider_status TEXT NULL`,
-  `ALTER TABLE deposits ADD COLUMN IF NOT EXISTS provider_next_action JSONB NULL`,
-  `ALTER TABLE deposits ADD COLUMN IF NOT EXISTS idempotency_key TEXT NULL`,
-  `ALTER TABLE deposits ADD COLUMN IF NOT EXISTS provider_total_minor INTEGER NULL`,
-  `ALTER TABLE deposits ADD COLUMN IF NOT EXISTS provider_merchant_minor INTEGER NULL`,
-  `ALTER TABLE deposits ADD COLUMN IF NOT EXISTS provider_fee_minor INTEGER NULL`,
-  `ALTER TABLE deposits ADD COLUMN IF NOT EXISTS failure_reason TEXT NULL`,
-  `CREATE UNIQUE INDEX IF NOT EXISTS deposits_provider_intent_id_uq ON deposits(provider_intent_id) WHERE provider_intent_id IS NOT NULL`,
-  `CREATE UNIQUE INDEX IF NOT EXISTS deposits_idempotency_key_uq ON deposits(idempotency_key) WHERE idempotency_key IS NOT NULL`,
-  `CREATE TABLE IF NOT EXISTS payments (
-    id TEXT PRIMARY KEY,
-    reference TEXT NOT NULL UNIQUE,
-    shinobipay_intent_id TEXT NULL UNIQUE,
-    customer_phone TEXT NOT NULL,
-    network TEXT NOT NULL,
-    requested_minor INTEGER NOT NULL,
-    total_minor INTEGER NOT NULL,
-    currency TEXT NOT NULL DEFAULT 'GHS',
-    status TEXT NOT NULL,
-    idempotency_key TEXT NOT NULL UNIQUE,
-    failure_reason TEXT NULL,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    credited_at TEXT NULL
-  )`,
-  `CREATE TABLE IF NOT EXISTS payment_events (
-    id TEXT PRIMARY KEY,
-    payment_id TEXT NOT NULL,
-    event_type TEXT NOT NULL,
-    payload JSONB NOT NULL,
-    created_at TEXT NOT NULL
-  )`,
-  `CREATE TABLE IF NOT EXISTS webhook_deliveries (
-    event_id TEXT PRIMARY KEY,
-    received_at TEXT NOT NULL,
-    verified BOOLEAN NOT NULL DEFAULT FALSE,
-    processed_at TEXT NULL
   )`,
   `CREATE TABLE IF NOT EXISTS commissions (
     id TEXT PRIMARY KEY,
@@ -262,6 +211,19 @@ const SCHEMA_STATEMENTS: string[] = [
     processed_at TEXT NOT NULL,
     payload JSONB NOT NULL
   )`,
+  `CREATE TABLE IF NOT EXISTS payment_events (
+    id TEXT PRIMARY KEY,
+    payment_id TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    payload JSONB NOT NULL,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS webhook_deliveries (
+    event_id TEXT PRIMARY KEY,
+    received_at TEXT NOT NULL,
+    verified BOOLEAN NOT NULL,
+    processed_at TEXT NULL
+  )`,
   `CREATE TABLE IF NOT EXISTS cashier_settings (
     id TEXT PRIMARY KEY,
     min_deposit DOUBLE PRECISION NOT NULL,
@@ -283,6 +245,19 @@ export async function ensurePgSchema(seedFallback?: () => NexusDb): Promise<void
         for (const stmt of SCHEMA_STATEMENTS) {
           await client.query(stmt);
         }
+        // Additive ShinobiPay migration: preserve existing deposits and wallet data.
+        await client.query(`ALTER TABLE deposits
+          ADD COLUMN IF NOT EXISTS provider_intent_id TEXT NULL,
+          ADD COLUMN IF NOT EXISTS provider_checkout_url TEXT NULL,
+          ADD COLUMN IF NOT EXISTS provider_client_secret TEXT NULL,
+          ADD COLUMN IF NOT EXISTS provider_status TEXT NULL,
+          ADD COLUMN IF NOT EXISTS provider_failure_reason TEXT NULL,
+          ADD COLUMN IF NOT EXISTS provider_next_action JSONB NULL,
+          ADD COLUMN IF NOT EXISTS idempotency_key TEXT NULL`);
+        await client.query(`CREATE UNIQUE INDEX IF NOT EXISTS deposits_idempotency_key_unique
+          ON deposits (user_id, idempotency_key) WHERE idempotency_key IS NOT NULL`);
+        await client.query(`CREATE UNIQUE INDEX IF NOT EXISTS deposits_provider_intent_id_unique
+          ON deposits (provider_intent_id) WHERE provider_intent_id IS NOT NULL`);
         const userCountRes = await client.query<{ cnt: string }>('SELECT COUNT(*)::text AS cnt FROM users');
         const matchCountRes = await client.query<{ cnt: string }>('SELECT COUNT(*)::text AS cnt FROM matches');
         const userCount = Number(userCountRes.rows[0]?.cnt ?? 0);
@@ -372,12 +347,9 @@ async function readDbSnapshot(client: PoolClient): Promise<NexusDb> {
     providerCheckoutUrl: r.provider_checkout_url ? String(r.provider_checkout_url) : undefined,
     providerClientSecret: r.provider_client_secret ? String(r.provider_client_secret) : undefined,
     providerStatus: r.provider_status ? String(r.provider_status) : undefined,
+    providerFailureReason: r.provider_failure_reason ? String(r.provider_failure_reason) : undefined,
     providerNextAction: r.provider_next_action ? (r.provider_next_action as Record<string, unknown>) : undefined,
     idempotencyKey: r.idempotency_key ? String(r.idempotency_key) : undefined,
-    providerTotalMinor: r.provider_total_minor !== null && r.provider_total_minor !== undefined ? Number(r.provider_total_minor) : undefined,
-    providerMerchantMinor: r.provider_merchant_minor !== null && r.provider_merchant_minor !== undefined ? Number(r.provider_merchant_minor) : undefined,
-    providerFeeMinor: r.provider_fee_minor !== null && r.provider_fee_minor !== undefined ? Number(r.provider_fee_minor) : undefined,
-    failureReason: r.failure_reason ? String(r.failure_reason) : undefined,
     bonusCredited: r.bonus_credited !== null ? Number(r.bonus_credited) : 0,
     confirmedAt: r.confirmed_at ? String(r.confirmed_at) : undefined,
     clearanceStep:
@@ -564,11 +536,10 @@ async function writeDbSnapshot(client: PoolClient, db: NexusDb): Promise<void> {
       `INSERT INTO deposits (
         id, user_id, user_name, user_contact, amount, currency, method_label, phone_or_ref,
         status, provider_reference, provider_event_id, provider_intent_id, provider_checkout_url,
-        provider_client_secret, provider_status, provider_next_action, idempotency_key,
-        provider_total_minor, provider_merchant_minor, provider_fee_minor, failure_reason,
-        bonus_credited, confirmed_at, clearance_step, referral_code_used, sub_admin_id,
-        commission_rate, commission_amount, created_at, archived_at, sort_order
-      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16::jsonb,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31)
+        provider_client_secret, provider_status, provider_failure_reason, provider_next_action,
+        idempotency_key, bonus_credited, confirmed_at, clearance_step, referral_code_used,
+        sub_admin_id, commission_rate, commission_amount, created_at, archived_at, sort_order
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17::jsonb,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28)
       ON CONFLICT (id) DO UPDATE SET
         status = EXCLUDED.status,
         provider_reference = EXCLUDED.provider_reference,
@@ -577,12 +548,9 @@ async function writeDbSnapshot(client: PoolClient, db: NexusDb): Promise<void> {
         provider_checkout_url = EXCLUDED.provider_checkout_url,
         provider_client_secret = EXCLUDED.provider_client_secret,
         provider_status = EXCLUDED.provider_status,
+        provider_failure_reason = EXCLUDED.provider_failure_reason,
         provider_next_action = EXCLUDED.provider_next_action,
         idempotency_key = EXCLUDED.idempotency_key,
-        provider_total_minor = EXCLUDED.provider_total_minor,
-        provider_merchant_minor = EXCLUDED.provider_merchant_minor,
-        provider_fee_minor = EXCLUDED.provider_fee_minor,
-        failure_reason = EXCLUDED.failure_reason,
         bonus_credited = EXCLUDED.bonus_credited,
         confirmed_at = EXCLUDED.confirmed_at,
         clearance_step = EXCLUDED.clearance_step,
@@ -607,12 +575,9 @@ async function writeDbSnapshot(client: PoolClient, db: NexusDb): Promise<void> {
         d.providerCheckoutUrl ?? null,
         d.providerClientSecret ?? null,
         d.providerStatus ?? null,
+        d.providerFailureReason ?? null,
         d.providerNextAction ? JSON.stringify(d.providerNextAction) : null,
         d.idempotencyKey ?? null,
-        d.providerTotalMinor ?? null,
-        d.providerMerchantMinor ?? null,
-        d.providerFeeMinor ?? null,
-        d.failureReason ?? null,
         d.bonusCredited ?? 0,
         d.confirmedAt ?? null,
         d.clearanceStep ?? null,
@@ -623,50 +588,6 @@ async function writeDbSnapshot(client: PoolClient, db: NexusDb): Promise<void> {
         d.createdAt,
         d.archivedAt ?? null,
         i,
-      ]
-    );
-  }
-
-  // Additive ShinobiPay payment mirror. Existing deposit/wallet records remain
-  // the application source of truth; this table provides the required payment
-  // audit fields without deleting or rewriting historical wallet data.
-  for (const d of db.deposits) {
-    if (!d.providerReference || !d.idempotencyKey) continue;
-    const network = /mtn/i.test(d.methodLabel) ? 'MTN'
-      : /telecel|vodafone/i.test(d.methodLabel) ? 'Telecel'
-      : /airtel|tigo/i.test(d.methodLabel) ? 'AirtelTigo'
-      : /card|debit|bank/i.test(d.methodLabel) ? 'CARD' : 'UNKNOWN';
-    await client.query(
-      `INSERT INTO payments (
-        id, reference, shinobipay_intent_id, customer_phone, network, requested_minor,
-        total_minor, currency, status, idempotency_key, failure_reason, created_at, updated_at, credited_at
-      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
-      ON CONFLICT (id) DO UPDATE SET
-        shinobipay_intent_id = EXCLUDED.shinobipay_intent_id,
-        total_minor = EXCLUDED.total_minor,
-        status = EXCLUDED.status,
-        failure_reason = EXCLUDED.failure_reason,
-        updated_at = EXCLUDED.updated_at,
-        credited_at = EXCLUDED.credited_at`,
-      [
-        d.id, d.providerReference, d.providerIntentId ?? null, d.phoneOrRef, network,
-        Math.round(d.amount * 100), d.providerTotalMinor ?? Math.round(d.amount * 100),
-        d.currency, d.status === 'completed' ? 'succeeded' : d.status === 'failed' ? 'failed' : d.providerStatus === 'expired' ? 'expired' : 'pending',
-        d.idempotencyKey, d.failureReason ?? null, d.createdAt, new Date().toISOString(),
-        d.confirmedAt ?? null,
-      ]
-    );
-  }
-
-  // paymentNotifications is the existing append-only event journal. Mirror it
-  // into payment_events for reporting; conflict handling prevents duplicate rows.
-  for (const event of db.paymentNotifications) {
-    await client.query(
-      `INSERT INTO payment_events (id, payment_id, event_type, payload, created_at)
-       VALUES ($1,$2,$3,$4::jsonb,$5) ON CONFLICT (id) DO NOTHING`,
-      [
-        event.providerEventId, event.depositId ?? event.providerReference,
-        event.status, JSON.stringify(event.payload ?? {}), event.processedAt,
       ]
     );
   }
@@ -846,6 +767,11 @@ async function writeDbSnapshot(client: PoolClient, db: NexusDb): Promise<void> {
         JSON.stringify(n.payload ?? {}),
       ]
     );
+    await client.query(
+      `INSERT INTO payment_events (id, payment_id, event_type, payload, created_at)
+       VALUES ($1,$2,$3,$4::jsonb,$5) ON CONFLICT (id) DO NOTHING`,
+      [n.id, n.depositId ?? n.providerReference, n.status, JSON.stringify(n.payload ?? {}), n.processedAt]
+    );
   }
 
   await client.query(
@@ -903,20 +829,21 @@ export async function pgMutateDb<M extends { result: unknown; save?: boolean }>(
 }
 
 
-/** Records verified webhook delivery metadata without touching wallet state. */
-export async function recordWebhookDelivery(
+// Dedicated delivery ledger for webhook receipt/signature/processing timestamps.
+export async function recordWebhookDeliveryAudit(
   eventId: string,
   verified: boolean,
-  processed: boolean,
+  processed = false
 ): Promise<void> {
-  if (!isPostgresConfigured()) return;
+  await ensurePgSchema();
+  const pool = getPgPool();
   const now = new Date().toISOString();
-  await getPgPool().query(
+  await pool.query(
     `INSERT INTO webhook_deliveries (event_id, received_at, verified, processed_at)
-     VALUES ($1,$2,$3,$4)
+     VALUES ($1, $2, $3, $4)
      ON CONFLICT (event_id) DO UPDATE SET
-       verified = webhook_deliveries.verified OR EXCLUDED.verified,
+       verified = EXCLUDED.verified,
        processed_at = COALESCE(EXCLUDED.processed_at, webhook_deliveries.processed_at)`,
-    [eventId, now, verified, processed ? now : null],
+    [eventId, now, verified, processed ? now : null]
   );
 }
