@@ -1500,12 +1500,20 @@ async function startServer() {
         return;
       }
 
-      let customerPhone = phoneOrRef.replace(/[^\d+]/g, '');
-      if (customerPhone.startsWith('+233')) customerPhone = `0${customerPhone.slice(4)}`;
-      else if (customerPhone.startsWith('233')) customerPhone = `0${customerPhone.slice(3)}`;
-      else if (/^\d{9}$/.test(customerPhone)) customerPhone = `0${customerPhone}`;
+      // Normalize all common Ghana formats to the local 10-digit form
+      // expected by ShinobiPay (e.g. 0241234567). In particular, accept a
+      // leading 0 whether the customer entered it locally or after +233.
+      const normalizeShinobiGhanaPhone = (raw: string): string => {
+        const digits = raw.replace(/\D/g, '');
+        let national = digits;
+        if (digits.startsWith('233')) national = digits.slice(3);
+        if (/^0\d{9}$/.test(national)) return national;
+        if (/^\d{9}$/.test(national)) return `0${national}`;
+        return '';
+      };
+      const customerPhone = normalizeShinobiGhanaPhone(phoneOrRef);
       if (network && !/^0\d{9}$/.test(customerPhone)) {
-        res.status(400).json({ error: 'Enter a valid Ghana mobile money number.' });
+        res.status(400).json({ error: 'Enter a valid Ghana mobile money number (e.g. 0241234567 or +233241234567).' });
         return;
       }
 
