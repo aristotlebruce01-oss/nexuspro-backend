@@ -1490,9 +1490,11 @@ async function startServer() {
         return;
       }
 
+      // ShinobiPay expects the documented network enum in uppercase.
+      // Keep these values exact; mixed-case labels can be rejected by the API.
       const network = /mtn/i.test(methodLabel) ? 'MTN'
-        : /telecel|vodafone/i.test(methodLabel) ? 'Telecel'
-        : /airtel|tigo/i.test(methodLabel) ? 'AirtelTigo'
+        : /telecel|vodafone/i.test(methodLabel) ? 'TELECEL'
+        : /airtel|tigo/i.test(methodLabel) ? 'AIRTELTIGO'
         : '';
       const isCard = /card|debit|bank/i.test(methodLabel);
       if (currencyRequested !== 'GHS' || (!network && !isCard)) {
