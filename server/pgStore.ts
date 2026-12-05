@@ -847,3 +847,27 @@ export async function recordWebhookDeliveryAudit(
     [eventId, now, verified, processed ? now : null]
   );
 }
+
+
+/**
+ * Lightweight public sportsbook read. Unlike pgReadDb/pgMutateDb this only
+ * selects the two sportsbook tables needed to paint the fixtures, avoiding
+ * loading users, deposits, tickets and wallet history before matches render.
+ */
+export async function pgReadSportsbookState(): Promise<{
+  matches: MatchEvent[];
+  boostedSpecials: BoostedSpecial[];
+}> {
+  await ensurePgSchema();
+  const pool = getPgPool();
+  const [matchesRes, boostsRes] = await Promise.all([
+    pool.query<{ data: MatchEvent }>('SELECT data FROM matches ORDER BY sort_order ASC'),
+    pool.query<{ data: BoostedSpecial }>(
+      'SELECT data FROM boosted_specials ORDER BY sort_order ASC'
+    ),
+  ]);
+  return {
+    matches: matchesRes.rows.map((row) => row.data),
+    boostedSpecials: boostsRes.rows.map((row) => row.data),
+  };
+}

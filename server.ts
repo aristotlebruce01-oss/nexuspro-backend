@@ -4,7 +4,7 @@ import path from 'node:path';
 import dotenv from 'dotenv';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { createServer as createViteServer } from 'vite';
-import { isPostgresConfigured, recordWebhookDeliveryAudit } from './server/pgStore.ts';
+import { isPostgresConfigured, pgReadSportsbookState, recordWebhookDeliveryAudit } from './server/pgStore.ts';
 import {
   generateUniqueReferralCode,
   hashPassword,
@@ -2970,6 +2970,22 @@ async function startServer() {
         return { result: db.payoutAccounts, save: true };
       });
       res.json({ accounts });
+    })
+  );
+
+  // Lightweight first paint: fetch only fixtures and boosts so the Home screen
+  // does not wait for the full wallet/user/ticket snapshot or settlement lock.
+  app.get(
+    '/api/sportsbook/quick-state',
+    asyncHandler(async (_req, res) => {
+      const state = isPostgresConfigured()
+        ? await pgReadSportsbookState()
+        : await readStore().then((db) => ({
+            matches: db.matches,
+            boostedSpecials: db.boostedSpecials,
+          }));
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ...state, serverTime: Date.now() });
     })
   );
 
